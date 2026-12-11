@@ -148,7 +148,7 @@ class Pipeline(
                 !FocusAccessibilityService.isPasswordFieldFocused()
             ) {
                 session.live = try {
-                    OnDeviceTranscriber.start(context, startSettings.language)
+                    OnDeviceTranscriber.start(context, startSettings.language, startSettings.vocabulary)
                 } catch (_: RuntimeException) {
                     null
                 }

@@ -80,7 +80,10 @@ internal class OnDeviceTranscriber private constructor(
     suspend fun finish(timeoutMs: Long): String? {
         closeInput()
         val completed = withTimeoutOrNull(timeoutMs) { done.await() }
-        val text = segments.toString().trim().ifBlank { lastPartial.trim() }
+        // A partial that arrived after the last finalized segment holds the final words the user
+        // said just before stopping; it is never covered by a segment, so keep it.
+        append(lastPartial.trim())
+        val text = segments.toString().trim()
         destroy()
         return when {
             completed == false -> null
@@ -104,16 +107,17 @@ internal class OnDeviceTranscriber private constructor(
         done.complete(false)
     }
 
+    /** Main thread. A finalized piece of text; it supersedes the in-progress partial. */
+    private fun append(text: String) {
+        lastPartial = ""
+        if (text.isEmpty()) return
+        if (segments.isNotEmpty()) segments.append(' ')
+        segments.append(text)
+    }
+
     private val listener = object : RecognitionListener {
         private fun text(bundle: Bundle?) =
             bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-
-        private fun append(text: String) {
-            if (text.isEmpty()) return
-            if (segments.isNotEmpty()) segments.append(' ')
-            segments.append(text)
-            lastPartial = ""
-        }
 
         override fun onPartialResults(partialResults: Bundle?) {
             text(partialResults).takeIf { it.isNotEmpty() }?.let { lastPartial = it }
@@ -153,6 +157,7 @@ internal class OnDeviceTranscriber private constructor(
 
     companion object {
         private val END = ByteArray(0)
+        private const val MAX_HINTS = 100
         private var downloadRequested = false
 
         fun isLanguageMissing(code: Int?) =
@@ -168,7 +173,7 @@ internal class OnDeviceTranscriber private constructor(
         }
 
         /** Main thread. Null when this phone has no usable recognizer (Voicey then uses Whisper). */
-        fun start(context: Context, language: String): OnDeviceTranscriber? {
+        fun start(context: Context, language: String, vocabulary: List<String>): OnDeviceTranscriber? {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
             val onDevice = SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
             if (!onDevice && !SpeechRecognizer.isRecognitionAvailable(context)) return null
@@ -194,7 +199,15 @@ internal class OnDeviceTranscriber private constructor(
                         .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
                         .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16_000)
                         // One session for the whole recording; it ends when the pipe closes.
-                        .putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE),
+                        .putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+                        .apply {
+                            // The user's Dictionary words as recognition hints (names, brands).
+                            // Recognizers that don't support biasing ignore it.
+                            val hints = vocabulary.map(String::trim).filter(String::isNotEmpty).take(MAX_HINTS)
+                            if (hints.isNotEmpty()) {
+                                putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, ArrayList(hints))
+                            }
+                        },
                 )
                 transcriber
             } catch (_: RuntimeException) {
