@@ -1048,8 +1048,8 @@ class FloatingBubbleService : LifecycleService() {
         private const val COLOR_TRANSITION_MS = 180L
         private const val LEARNING_PILL_ABOVE_KEYBOARD_DP = 48
         private const val LEARNING_PILL_BOTTOM_MARGIN_DP = 72
-        /** Stays up long enough to notice and Undo; it is small and passes touches through. */
-        private const val LEARNING_CARD_DURATION_MS = 60_000L
+        /** A brief, small notice; Undo is also always available in the Dictionary screen. */
+        private const val LEARNING_CARD_DURATION_MS = 3_000L
 
         fun start(context: Context) {
             val intent = Intent(context, FloatingBubbleService::class.java)
