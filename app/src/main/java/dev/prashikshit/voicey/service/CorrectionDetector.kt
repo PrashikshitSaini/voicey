@@ -65,6 +65,21 @@ internal object CorrectionDetector {
         return editDistance(a, b) <= maxOf(2, longer / 2)
     }
 
+    /**
+     * True when the user rewrote the dictation rather than fixing words in it: most dictated words
+     * are gone, or there are many separate replacements. Words typed after it don't count.
+     */
+    fun isRewrite(inserted: String, final: String, candidateCount: Int): Boolean {
+        if (candidateCount > MAX_LEARN_CANDIDATES) return true
+        val dictated = tokenize(inserted).map { it.lowercase() }
+        if (dictated.size < 3) return false
+        val remaining = tokenize(final).mapTo(HashSet()) { it.lowercase() }
+        val missing = dictated.count { it !in remaining }
+        return missing * 10 > dictated.size * 4
+    }
+
+    private const val MAX_LEARN_CANDIDATES = 3
+
     private fun editDistance(a: String, b: String): Int {
         var previous = IntArray(b.length + 1) { it }
         for (i in 1..a.length) {

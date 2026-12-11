@@ -62,7 +62,14 @@ data class Settings(
         val TRANSCRIPTION_MODEL_SUGGESTIONS = listOf(
             "whisper-large-v3-turbo",
             "whisper-large-v3",
+            ON_DEVICE_TRANSCRIPTION,
         )
+
+        /**
+         * Pseudo-model: Android's own recognizer transcribes while the user speaks ("instant").
+         * Falls back to [DEFAULT_TRANSCRIPTION_MODEL] on Groq when it fails or hears nothing.
+         */
+        const val ON_DEVICE_TRANSCRIPTION = "android-on-device-instant"
         val CLEANUP_MODEL_SUGGESTIONS = listOf(
             "openai/gpt-oss-20b",
             "openai/gpt-oss-120b",

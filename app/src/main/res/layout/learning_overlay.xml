@@ -1,31 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Small, unobtrusive "learned" pill shown near the bottom of the screen. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
+    android:layout_width="wrap_content"
     android:layout_height="wrap_content"
+    android:alpha="0.94"
     android:background="@drawable/learning_card_background"
-    android:elevation="12dp"
+    android:elevation="4dp"
     android:gravity="center_vertical"
+    android:minHeight="36dp"
     android:orientation="horizontal"
-    android:paddingStart="16dp"
-    android:paddingTop="10dp"
-    android:paddingEnd="8dp"
-    android:paddingBottom="10dp">
+    android:paddingStart="14dp"
+    android:paddingEnd="4dp">
 
     <TextView
         android:id="@+id/learning_message"
-        android:layout_width="0dp"
-        android:layout_height="wrap_content"
-        android:layout_weight="1"
-        android:maxLines="2"
-        android:textColor="@color/bubble_icon"
-        android:textSize="14sp" />
-
-    <com.google.android.material.button.MaterialButton
-        android:id="@+id/btn_undo_learning"
-        style="@style/Widget.Material3.Button.TextButton"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:minWidth="64dp"
+        android:ellipsize="middle"
+        android:maxWidth="240dp"
+        android:singleLine="true"
+        android:textColor="@color/bubble_icon"
+        android:textSize="12sp" />
+
+    <TextView
+        android:id="@+id/btn_undo_learning"
+        android:layout_width="wrap_content"
+        android:layout_height="36dp"
+        android:background="?android:attr/selectableItemBackgroundBorderless"
+        android:gravity="center"
+        android:paddingStart="10dp"
+        android:paddingEnd="10dp"
         android:text="@string/undo_learning"
-        android:textColor="@color/brand_accent" />
+        android:textColor="@color/brand_accent"
+        android:textSize="12sp"
+        android:textStyle="bold" />
 </LinearLayout>

@@ -6,6 +6,7 @@ import dev.prashikshit.voicey.data.LearnedCorrections
 import dev.prashikshit.voicey.data.Settings
 import dev.prashikshit.voicey.net.PostProcessException
 import dev.prashikshit.voicey.net.PostProcessor
+import dev.prashikshit.voicey.net.QuickCleanup
 import dev.prashikshit.voicey.net.TranscriptionException
 import dev.prashikshit.voicey.net.WhisperClient
 import java.io.File
@@ -140,10 +141,21 @@ class Pipeline(
         var reason: StopReason? = null
         try {
             // Settings decryption and all AudioRecord construction/startup are blocking.
+            val startSettings = withContext(NonCancellable + Dispatchers.IO) { Settings.load(context) }
+            // Instant mode: the recognizer must exist before capture so it hears the first word.
+            if (!session.cancelRequested &&
+                startSettings.transcriptionModel == Settings.ON_DEVICE_TRANSCRIPTION &&
+                !FocusAccessibilityService.isPasswordFieldFocused()
+            ) {
+                session.live = try {
+                    OnDeviceTranscriber.start(context, startSettings.language)
+                } catch (_: RuntimeException) {
+                    null
+                }
+            }
             withContext(NonCancellable + Dispatchers.IO) {
-                val settings = Settings.load(context)
                 if (session.cancelRequested) return@withContext
-                recorder.start(settings.microphoneSelection)
+                recorder.start(startSettings.microphoneSelection)
                 session.captureStarted = true
             }
             if (!session.captureStarted) return
@@ -187,7 +199,9 @@ class Pipeline(
                 return
             }
 
-            processAudio(session.generation, file, DictationTimings(context, session.stoppedAtMs))
+            val live = session.live
+            session.live = null
+            processAudio(session.generation, file, DictationTimings(context, session.stoppedAtMs), live)
         } catch (_: CancellationException) {
             // cancel() has already invalidated this generation; finally still owns stop/delete.
         } catch (e: TranscriptionException) {
@@ -214,6 +228,9 @@ class Pipeline(
                     session.stoppedNotified = true
                     notifyRecordingStopped()
                 }
+                // Discard, too-short and failure paths never consumed the instant recognizer.
+                session.live?.cancel()
+                session.live = null
                 stopLiveDraft()
                 session.audioFile?.let { deleteRecording(it, session.generation) }
                 if (isCurrent(session.generation) && state == State.PROCESSING) updateState(State.IDLE)
@@ -296,36 +313,72 @@ class Pipeline(
         }
     }
 
-    private suspend fun processAudio(generation: Long, file: File, timings: DictationTimings) {
+    private suspend fun processAudio(
+        generation: Long,
+        file: File,
+        timings: DictationTimings,
+        live: OnDeviceTranscriber?,
+    ) {
         timings.stage("mic_release")
         timings.note("audio_s", "%.1f".format(Locale.US, (file.length() - 44).coerceAtLeast(0) / 32_000.0))
         timings.note("upload_kb", file.length() / 1024)
         timings.note("mic", recorder.lastInputLabel)
         var outcome = "error"
         try {
-            outcome = processAudioTimed(generation, file, timings)
+            outcome = processAudioTimed(generation, file, timings, live)
         } finally {
+            live?.cancel()
             timings.finish(outcome)
         }
     }
 
-    private suspend fun processAudioTimed(generation: Long, file: File, timings: DictationTimings): String {
+    private suspend fun processAudioTimed(
+        generation: Long,
+        file: File,
+        timings: DictationTimings,
+        live: OnDeviceTranscriber?,
+    ): String {
         val (settings, corrections) = withContext(Dispatchers.IO) {
             Settings.load(context) to LearnedCorrections(context).all()
         }
         timings.stage("settings")
-        if (!settings.isReady()) {
+        val instant = settings.transcriptionModel == Settings.ON_DEVICE_TRANSCRIPTION
+        // Instant mode works without a Groq key (no fallback or cleanup then); Whisper needs one.
+        if (!settings.isReady() && !(instant && live != null)) {
             failIfCurrent(generation, "Set API key in Voicey settings")
             return "no_api_key"
         }
         timings.note("stt", settings.transcriptionModel)
         timings.note("llm", settings.cleanupModel)
 
-        val whisper = WhisperClient(settings)
-        val raw = whisper.transcribe(file)
+        val liveText = live?.finish(ON_DEVICE_FINISH_MS)
+        val raw: String = if (liveText != null) {
+            timings.note("stt_engine", if (live?.onDevice == true) "android_on_device" else "android_service")
+            liveText
+        } else {
+            if (instant) {
+                timings.note("stt_engine", if (live == null) "whisper_no_recognizer" else "whisper_fallback")
+                live?.errorCode?.let { timings.note("stt_error", it) }
+                if (live != null && OnDeviceTranscriber.isLanguageMissing(live.errorCode)) {
+                    OnDeviceTranscriber.requestLanguageDownload(context, live.languageTag)
+                    onMessageIfCurrent(generation, "Getting the on-device language — used Groq this time")
+                }
+            }
+            if (!settings.isReady()) {
+                failIfCurrent(generation, "Instant mode heard nothing; add a Groq key for fallback")
+                return "no_api_key"
+            }
+            // The pseudo-model name is not a Groq model: fall back to the default Whisper.
+            val whisperSettings = if (instant) {
+                settings.copy(transcriptionModel = Settings.DEFAULT_TRANSCRIPTION_MODEL)
+            } else settings
+            val whisper = WhisperClient(whisperSettings)
+            val text = whisper.transcribe(file)
+            timings.note("stt_requests", whisper.lastRequestCount)
+            whisper.lastMinAvgLogprob?.let { timings.note("stt_min_logprob", "%.2f".format(Locale.US, it)) }
+            text
+        }
         timings.stage("transcribe")
-        timings.note("stt_requests", whisper.lastRequestCount)
-        whisper.lastMinAvgLogprob?.let { timings.note("stt_min_logprob", "%.2f".format(Locale.US, it)) }
         if (raw.isBlank()) {
             updateStateIfCurrent(generation, State.IDLE)
             onMessageIfCurrent(generation, "Heard nothing")
@@ -347,7 +400,12 @@ class Pipeline(
         // Cleanup is polish, not a requirement: a slow or failing model must never cost the
         // user their dictation. On timeout/failure the Whisper transcript is inserted as-is.
         var cleanupResult = "ok"
-        val cleaned = try {
+        val cleaned = if (!settings.isReady() || QuickCleanup.isShort(raw)) {
+            // Short dictations skip the cleanup model's network round trip; a local pass removes
+            // fillers and applies learned corrections instead.
+            cleanupResult = if (settings.isReady()) "skipped_short" else "skipped_no_key"
+            QuickCleanup.clean(raw, corrections, ctx.textBefore)
+        } else try {
             withTimeout(CLEANUP_DEADLINE_MS) { PostProcessor(settings, corrections).clean(raw, ctx) }
         } catch (_: TimeoutCancellationException) {
             cleanupResult = "timeout"
@@ -374,9 +432,11 @@ class Pipeline(
 
         when (result) {
             TextInjector.InsertionResult.WROTE -> {
-                if (settings.learnCorrections) {
+                // Password fields are never recorded in history or watched for edits.
+                if (settings.learnCorrections && !FocusAccessibilityService.isPasswordFieldFocused()) {
                     CorrectionLearner.onTextInserted(
                         context = context,
+                        raw = raw,
                         inserted = toInsert,
                         packageName = targetPackage,
                         textBefore = ctx.textBefore,
@@ -458,6 +518,8 @@ class Pipeline(
                 val settings = withContext(Dispatchers.IO) { Settings.load(context) }
                 if (state != State.RECORDING || !recorder.isRecording() ||
                     settings.compactBubble || !settings.liveDraftPreview ||
+                    // Instant mode already transcribes live; previews would call Groq with a non-model.
+                    settings.transcriptionModel == Settings.ON_DEVICE_TRANSCRIPTION ||
                     FocusAccessibilityService.isPasswordFieldFocused()
                 ) return@launch
                 liveDraftSettings = settings
@@ -473,6 +535,7 @@ class Pipeline(
 
     /** Called on Recorder's capture thread. It never alters the final recording flow. */
     private fun onAudioChunk(chunk: ByteArray, length: Int) {
+        activeSession?.live?.write(chunk, length)
         if (!liveDraft.isActive()) return
         if (LiveDraftPrivacyPolicy.mustClearPreview(
                 isPreviewActive = true,
@@ -555,6 +618,8 @@ class Pipeline(
         @Volatile var stoppedNotified = false
         @Volatile var runFinished = false
         @Volatile var stoppedAtMs = 0L
+        /** Instant-mode recognizer; created and finished on the main thread, fed by the capture thread. */
+        @Volatile var live: OnDeviceTranscriber? = null
     }
 
     private companion object {
@@ -565,6 +630,8 @@ class Pipeline(
         const val STOP_TIMEOUT_MS = 3_000L
         /** gpt-oss-20b at low reasoning effort normally answers in well under a second on Groq. */
         const val CLEANUP_DEADLINE_MS = 5_000L
+        /** The recognizer has heard all but the last moment; this only bounds a stuck one. */
+        const val ON_DEVICE_FINISH_MS = 2_500L
         val WORD_REGEX = Regex("[\\p{L}\\p{M}\\p{N}']+")
     }
 }

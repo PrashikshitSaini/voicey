@@ -7,62 +7,82 @@ import android.os.SystemClock
 import android.widget.Toast
 import dev.prashikshit.voicey.R
 import dev.prashikshit.voicey.data.Correction
+import dev.prashikshit.voicey.data.DictationHistory
 import dev.prashikshit.voicey.data.LearnedCorrections
+import dev.prashikshit.voicey.data.Settings
+import dev.prashikshit.voicey.net.LearningJudge
+import java.util.concurrent.Executors
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Learns replacements the user makes shortly after Voicey inserts a dictation.
+ * Learns spellings the user fixes after a dictation — deliberately, not word by word.
  *
- * Every quiet edit burst is compared with the previous field snapshot immediately;
- * qualifying replacements are persisted and surfaced through [setFeedbackListener].
- * This avoids the old, unreliable requirement to close the keyboard or wait 45 seconds.
+ * 1. Every dictation is recorded in the private [DictationHistory] (heard, typed).
+ * 2. The field is watched for about a minute after the user's last edit (or until the keyboard
+ *    closes / the next dictation), and only the final edited text counts.
+ * 3. A rewrite (most dictated words gone) is never learned. Otherwise the word-level replacements
+ *    that look like misrecognitions become candidates, and [LearningJudge] (the cleanup model)
+ *    decides in the background which are recurring recognition errors worth learning.
  */
 object CorrectionLearner {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val persistenceLock = Any()
-    private val reviewRunnable = Runnable { processPendingEdits() }
-    private val deletionGraceRunnable = Runnable { settlePendingDeletion() }
     private val timeoutRunnable = Runnable { finalizeSession() }
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "voicey-learner").apply { isDaemon = true } }
     private var session: Session? = null
 
     @Volatile
     private var feedbackListener: ((List<Correction>) -> Unit)? = null
 
+    private class HistoryId {
+        @Volatile var value = 0L
+    }
+
     private class Session(
         val appContext: Context,
         val packageName: String,
         val startedAtMs: Long,
-        val learnableTokens: MutableSet<String>,
+        val raw: String,
+        val inserted: String,
+        val learnableTokens: Set<String>,
         var referenceText: String,
+        val historyId: HistoryId,
         var latestText: String? = null,
-        var pendingDeletionText: String? = null,
-        var insertionBaselineObserved: Boolean = false,
-        val emittedWrong: MutableSet<String> = mutableSetOf(),
+        var baselineObserved: Boolean = false,
     )
 
     fun setFeedbackListener(listener: ((List<Correction>) -> Unit)?) {
         feedbackListener = listener
     }
 
-    /** Opens a learning window. Any pending edits from the previous dictation settle first. */
+    /** Main thread. Opens a learning window; the previous dictation's window settles first. */
     fun onTextInserted(
         context: Context,
+        raw: String,
         inserted: String,
         packageName: String,
         textBefore: String,
         textAfter: String,
     ) {
         finalizeSession()
+        val appContext = context.applicationContext
+        val historyId = HistoryId()
+        worker.execute {
+            historyId.value = DictationHistory(appContext).add(packageName, raw, inserted)
+        }
         if (packageName.isBlank()) return
-        val insertedTokens = CorrectionDetector.tokenize(inserted)
-            .mapTo(mutableSetOf()) { it.lowercase() }
-        if (insertedTokens.isEmpty()) return
+        val tokens = CorrectionDetector.tokenize(inserted).mapTo(mutableSetOf()) { it.lowercase() }
+        if (tokens.isEmpty()) return
         session = Session(
-            appContext = context.applicationContext,
+            appContext = appContext,
             packageName = packageName,
             startedAtMs = SystemClock.elapsedRealtime(),
-            learnableTokens = insertedTokens,
+            raw = raw,
+            inserted = inserted,
+            learnableTokens = tokens,
             referenceText = "$textBefore$inserted$textAfter",
+            historyId = historyId,
         )
         scheduleTimeout()
     }
@@ -71,68 +91,44 @@ object CorrectionLearner {
     fun wantsTextFrom(packageName: String?): Boolean =
         session?.packageName != null && session?.packageName == packageName
 
-    /** Called for every observable text change in the field Voicey just wrote. */
+    /** Main thread: every observable text change in the field Voicey just wrote. */
     fun onTextChanged(packageName: String?, text: String) {
         val active = session ?: return
         if (packageName != active.packageName) return
-
-        // Some keyboards report a replacement as two separate bursts: first delete the
-        // old word, then insert the new one. Keep the pre-deletion snapshot alive when
-        // the second half arrives instead of treating them as unrelated edits.
-        mainHandler.removeCallbacks(deletionGraceRunnable)
-        active.pendingDeletionText = null
-
-        // The insertion itself often arrives asynchronously after onTextInserted(). Use
-        // that early event as exact ground truth instead of mistaking reconstruction
-        // differences for a correction. A very fast genuine replacement is still
-        // reviewed, so correcting immediately after dictation cannot be swallowed.
+        // The insertion itself usually arrives just after onTextInserted(). Adopt it as the exact
+        // baseline unless it already contains a replacement or deletion by the user.
         val elapsed = SystemClock.elapsedRealtime() - active.startedAtMs
-        if (!active.insertionBaselineObserved && elapsed <= INSERTION_SETTLE_MS) {
-            val referenceTokenCount = CorrectionDetector.tokenize(active.referenceText).size
-            val observedTokenCount = CorrectionDetector.tokenize(text).size
-            val containsReplacement = CorrectionDetector.detect(
-                original = active.referenceText,
-                final = text,
-                learnableTokens = active.learnableTokens,
-            ).isNotEmpty()
-            val looksLikeUserDeletion = observedTokenCount < referenceTokenCount
-            if (!containsReplacement && !looksLikeUserDeletion) {
+        if (!active.baselineObserved && elapsed <= INSERTION_SETTLE_MS) {
+            val replaced = CorrectionDetector.detect(active.referenceText, text, active.learnableTokens).isNotEmpty()
+            val shorter = CorrectionDetector.tokenize(text).size < CorrectionDetector.tokenize(active.referenceText).size
+            if (!replaced && !shorter) {
                 active.referenceText = text
-                active.insertionBaselineObserved = true
-                active.latestText = null
+                active.baselineObserved = true
                 scheduleTimeout()
                 return
             }
         }
-        active.insertionBaselineObserved = true
+        active.baselineObserved = true
         active.latestText = text
-
-        mainHandler.removeCallbacks(reviewRunnable)
-        mainHandler.postDelayed(reviewRunnable, EDIT_DEBOUNCE_MS)
         scheduleTimeout()
     }
 
-    /** Keyboard dismissal flushes the final edit immediately instead of losing it. */
+    /** Keyboard dismissal ends the editing pass. */
     fun onKeyboardClosed() {
         finalizeSession()
     }
 
-    /** Removes a just-learned batch after the user taps Undo on the feedback card. */
+    /** Removes a just-learned batch after the user taps Undo. */
     fun forget(context: Context, corrections: List<Correction>) {
         if (corrections.isEmpty()) return
-        Thread({
-            synchronized(persistenceLock) {
-                val store = LearnedCorrections(context.applicationContext)
-                corrections.forEach { store.delete(it.wrong) }
-            }
+        val appContext = context.applicationContext
+        worker.execute {
+            val store = LearnedCorrections(appContext)
+            corrections.forEach { store.delete(it.wrong) }
             mainHandler.post {
-                Toast.makeText(
-                    context.applicationContext,
-                    R.string.correction_forgotten,
-                    Toast.LENGTH_SHORT,
-                ).show()
+                Toast.makeText(appContext, R.string.correction_forgotten, Toast.LENGTH_SHORT).show()
             }
-        }, "voicey-learner-undo").start()
+        }
     }
 
     private fun scheduleTimeout() {
@@ -141,83 +137,81 @@ object CorrectionLearner {
     }
 
     private fun finalizeSession() {
-        mainHandler.removeCallbacks(reviewRunnable)
-        mainHandler.removeCallbacks(deletionGraceRunnable)
         mainHandler.removeCallbacks(timeoutRunnable)
-        processPendingEdits()
-        mainHandler.removeCallbacks(deletionGraceRunnable)
+        val active = session ?: return
         session = null
+        val final = active.latestText?.takeIf { it != active.referenceText }
+        val candidates = final?.let {
+            CorrectionDetector.detect(active.referenceText, it, active.learnableTokens)
+        }.orEmpty()
+        val rewritten = final != null && isRewrite(active.inserted, final, candidates.size)
+        worker.execute { judgeAndLearn(active, final, candidates, rewritten) }
     }
 
-    private fun processPendingEdits() {
-        val active = session ?: return
-        val finalText = active.latestText ?: return
-        active.latestText = null
-        if (finalText == active.referenceText) return
-
-        val allDetected = CorrectionDetector.detect(
-            original = active.referenceText,
-            final = finalText,
-            learnableTokens = active.learnableTokens,
-        )
-
-        // Gboard, Samsung Keyboard, and others can pause between their delete and insert
-        // events. A deletion-only snapshot is therefore held briefly. If typing follows,
-        // the combined replacement is compared against the original text and learned.
-        if (
-            allDetected.isEmpty() &&
-            CorrectionDetector.tokenize(finalText).size <
-                CorrectionDetector.tokenize(active.referenceText).size
-        ) {
-            active.pendingDeletionText = finalText
-            mainHandler.postDelayed(deletionGraceRunnable, DELETION_GRACE_MS)
-            return
-        }
-
-        active.pendingDeletionText = null
-        val detected = allDetected.filter { correction ->
-            active.emittedWrong.add(correction.wrong.lowercase())
-        }
-
-        // Every quiet edit becomes the next baseline. This makes a later correction
-        // independent of unrelated typing the user did earlier in the same session.
-        active.referenceText = finalText
-        if (detected.isEmpty()) return
-
-        detected.forEach { correction ->
-            CorrectionDetector.tokenize(correction.right)
-                .mapTo(active.learnableTokens) { it.lowercase() }
-        }
-
-        Thread({
-            synchronized(persistenceLock) {
-                val store = LearnedCorrections(active.appContext)
-                detected.forEach { store.learn(it.wrong, it.right) }
+    /** Worker thread. */
+    private fun judgeAndLearn(active: Session, final: String?, candidates: List<Correction>, rewritten: Boolean) {
+        var learned = emptyList<Correction>()
+        val verdict = when {
+            final == null -> "unedited"
+            rewritten -> "rewritten"
+            candidates.isEmpty() -> "no_candidates"
+            else -> {
+                val settings = try {
+                    Settings.load(active.appContext)
+                } catch (_: Exception) {
+                    null
+                }
+                if (settings == null || !settings.isReady()) {
+                    "no_judge"
+                } else {
+                    val decided = try {
+                        runBlocking {
+                            withTimeoutOrNull(JUDGE_TIMEOUT_MS) {
+                                LearningJudge(settings).judge(active.raw, active.inserted, final, candidates)
+                            }
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    learned = decided.orEmpty()
+                    when {
+                        decided == null -> "judge_failed"
+                        learned.isEmpty() -> "judge_declined"
+                        else -> "learned"
+                    }
+                }
             }
+        }
+        if (learned.isNotEmpty()) {
+            val store = LearnedCorrections(active.appContext)
+            learned.forEach { store.learn(it.wrong, it.right) }
             mainHandler.post {
                 val listener = feedbackListener
                 if (listener != null) {
-                    listener(detected)
+                    listener(learned)
                 } else {
                     Toast.makeText(
                         active.appContext,
-                        "Learned: ${detected.joinToString { "${it.wrong} → ${it.right}" }}",
-                        Toast.LENGTH_LONG,
+                        "Learned: ${learned.joinToString { "${it.wrong} → ${it.right}" }}",
+                        Toast.LENGTH_SHORT,
                     ).show()
                 }
             }
-        }, "voicey-learner-save").start()
+        }
+        DictationHistory(active.appContext).recordOutcome(
+            id = active.historyId.value,
+            edited = final?.take(MAX_EDITED_CHARS),
+            learned = learned,
+            verdict = verdict,
+        )
     }
 
-    private fun settlePendingDeletion() {
-        val active = session ?: return
-        val deletedText = active.pendingDeletionText ?: return
-        active.pendingDeletionText = null
-        active.referenceText = deletedText
-    }
+    private fun isRewrite(inserted: String, final: String, candidateCount: Int) =
+        CorrectionDetector.isRewrite(inserted, final, candidateCount)
 
     private const val INSERTION_SETTLE_MS = 1_500L
-    private const val EDIT_DEBOUNCE_MS = 1_200L
-    private const val DELETION_GRACE_MS = 3_000L
+    /** The window stays open this long after the last edit. */
     private const val SESSION_TIMEOUT_MS = 60_000L
+    private const val JUDGE_TIMEOUT_MS = 20_000L
+    private const val MAX_EDITED_CHARS = 2_000
 }

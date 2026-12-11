@@ -861,12 +861,11 @@ class FloatingBubbleService : LifecycleService() {
                 getString(R.string.learned_corrections_count, corrections.size)
             }
 
-            val width = minOf(
-                (LEARNING_CARD_WIDTH_DP * density).toInt(),
-                resources.displayMetrics.widthPixels - (32 * density).toInt(),
-            )
+            // A small pill near the bottom: just above the keyboard when one is open, so it is
+            // never hidden behind it, and never over the middle of the screen.
+            val keyboardOpen = keyboardWantsBubble && lastKeyboardTop != FocusAccessibilityService.NO_KEYBOARD_TOP
             val params = WindowManager.LayoutParams(
-                width,
+                WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 overlayWindowType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -874,13 +873,21 @@ class FloatingBubbleService : LifecycleService() {
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT,
             ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = (layoutParams.y - (LEARNING_CARD_OFFSET_DP * density).toInt())
-                    .coerceAtLeast((24 * density).toInt())
+                if (keyboardOpen) {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    y = (lastKeyboardTop - (LEARNING_PILL_ABOVE_KEYBOARD_DP * density).toInt())
+                        .coerceAtLeast((24 * density).toInt())
+                } else {
+                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    y = (LEARNING_PILL_BOTTOM_MARGIN_DP * density).toInt()
+                }
             }
             try {
                 val card = LayoutInflater.from(themedContext).inflate(R.layout.learning_overlay, null)
-                card.findViewById<TextView>(R.id.learning_message).text = text
+                val messageView = card.findViewById<TextView>(R.id.learning_message)
+                messageView.text = text
+                // Tapping the message just dismisses the pill.
+                messageView.setOnClickListener { removeLearningCard() }
                 card.findViewById<View>(R.id.btn_undo_learning).setOnClickListener {
                     CorrectionLearner.forget(this, corrections)
                     removeLearningCard()
@@ -1039,9 +1046,10 @@ class FloatingBubbleService : LifecycleService() {
         private const val FALLBACK_BOTTOM_MARGIN_DP = 120
         private const val FADE_MS = 150L
         private const val COLOR_TRANSITION_MS = 180L
-        private const val LEARNING_CARD_WIDTH_DP = 320
-        private const val LEARNING_CARD_OFFSET_DP = 84
-        private const val LEARNING_CARD_DURATION_MS = 7_000L
+        private const val LEARNING_PILL_ABOVE_KEYBOARD_DP = 48
+        private const val LEARNING_PILL_BOTTOM_MARGIN_DP = 72
+        /** Stays up long enough to notice and Undo; it is small and passes touches through. */
+        private const val LEARNING_CARD_DURATION_MS = 60_000L
 
         fun start(context: Context) {
             val intent = Intent(context, FloatingBubbleService::class.java)
