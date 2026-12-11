@@ -27,6 +27,11 @@ class QuickCleanupTest {
         assertEquals("Ask Claude about cloudy days", QuickCleanup.clean("ask cloud about cloudy days", corrections, ""))
     }
 
+    @Test fun neverAppliesNumberOrTinyWordCorrectionsLocally() {
+        val corrections = listOf(Correction("30", "20"), Correction("T", "TUI"), Correction("UI", "TUI"))
+        assertEquals("Meet at 30 with the UI team", QuickCleanup.clean("meet at 30 with the UI team", corrections, ""))
+    }
+
     @Test fun continuesAnOpenSentenceInLowercase() {
         assertEquals("and the deck", QuickCleanup.clean("and the deck", emptyList(), "Bring the notes"))
         assertEquals("And the deck", QuickCleanup.clean("and the deck", emptyList(), "Bring the notes."))

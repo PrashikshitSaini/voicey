@@ -17,7 +17,9 @@ internal object QuickCleanup {
         var text = FILLER.replace(raw, " ")
         for (correction in corrections) {
             val wrong = correction.wrong.trim()
-            if (wrong.isEmpty()) continue
+            // Applied without any model judging the sentence, so only distinctive words qualify:
+            // never numbers or one- or two-letter words, which change meaning everywhere.
+            if (wrong.count(Char::isLetter) < 3 || wrong.any(Char::isDigit)) continue
             text = Regex("(?<![\\p{L}\\p{N}])${Regex.escape(wrong)}(?![\\p{L}\\p{N}])", RegexOption.IGNORE_CASE)
                 .replace(text) { correction.right }
         }

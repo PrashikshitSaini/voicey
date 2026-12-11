@@ -18,6 +18,7 @@ class LearnedCorrections(context: Context) {
     private val store = KeyStore(context)
 
     fun all(): List<Correction> {
+        purgeLegacyOnce()
         val raw = store.getString(KEY_CORRECTIONS, "[]")
         return try {
             val array = JSONArray(raw)
@@ -47,6 +48,19 @@ class LearnedCorrections(context: Context) {
         store.putString(KEY_CORRECTIONS, "[]")
     }
 
+    /**
+     * Up to v0.1.20 every word swap was learned ("30 → 20", "hat → Awwhat", "search → switch"),
+     * and those pairs corrupted later dictations. The judged learner replaced it in v0.1.21, so
+     * the old list is wiped once. Pairs taught by hand before this update go with it.
+     */
+    private fun purgeLegacyOnce() {
+        if (store.getString(KEY_SCHEMA, "1") == SCHEMA_JUDGED) return
+        store.edit {
+            putString(KEY_CORRECTIONS, "[]")
+            putString(KEY_SCHEMA, SCHEMA_JUDGED)
+        }
+    }
+
     /** Removes one learned or manually added correction by its wrong-side spelling. */
     fun delete(wrong: String) {
         save(all().filterNot { it.wrong.equals(wrong, ignoreCase = true) })
@@ -69,6 +83,8 @@ class LearnedCorrections(context: Context) {
 
     private companion object {
         const val KEY_CORRECTIONS = "learned_corrections"
+        const val KEY_SCHEMA = "learned_corrections_schema"
+        const val SCHEMA_JUDGED = "2"
         const val FIELD_WRONG = "w"
         const val FIELD_RIGHT = "r"
         const val MAX_ENTRIES = 100
